@@ -97,21 +97,32 @@ That includes Windows DNS lookups, background updates, and apps that ignore the 
      It turns it **off** again if you unplug the phone or stop the app.
    - When you close the window or press Ctrl+C, your original proxy settings are restored.
 
+   - While the phone is unplugged, anything still pointed at `127.0.0.1:8180` goes out over the PC's own internet instead of failing (`--fallback-direct`).
+     This matters for the **Claude desktop app**: each session copies the Windows proxy setting when it starts (as `HTTPS_PROXY`) and keeps it until the session ends.
+     If you close the launcher completely, restart any Claude desktop sessions that were started while the proxy was on.
+
    The same thing from a terminal: `python pc\usb_forward.py --port 8180 --system-proxy`.
    Leave off `--system-proxy` to only forward the port and set up your apps yourself.
 
 Windows will show "No internet" on the network icon. That's expected: apps that use the proxy work, and anything that ignores the proxy is blocked instead of leaking.
 To get those other apps working too, point Proxifier or sing-box at `127.0.0.1:8180` (SOCKS5).
 
-### Apps that ignore the Windows proxy (e.g. Steam downloads)
+### Apps that ignore the Windows proxy (e.g. Steam and Riot downloads)
 
 Some apps ignore the Windows proxy setting. Steam's store pages (`steamwebhelper.exe`) follow it, but its login and game downloads (`steam.exe`) connect directly.
 To force a specific program through the phone, use [ProxiFyre](https://github.com/wiresock/proxifyre). It's free and captures one app's connections, whatever the app's own settings say.
 
 1. Install ProxiFyre from its GitHub Releases page (the `win-x64-setup.exe`). It installs a packet-filter driver.
 2. That's all. `Phone Proxy.bat` asks for admin rights and then manages ProxiFyre for you:
-   - The first time it runs, it installs [`pc/proxifyre-app-config.json`](pc/proxifyre-app-config.json), which sends only `steam.exe` over TCP to the phone.
-     If you've edited ProxiFyre's config yourself, it keeps your version.
+   - It sets up ProxiFyre with the apps listed in [`pc/proxifyre-app-config.json`](pc/proxifyre-app-config.json), sent over TCP to the phone:
+     - `steam.exe`: Steam's login and game downloads.
+     - `RiotClientServices.exe`: Riot's downloads and patches for Valorant, League and TFT, plus login and chat.
+       The games themselves (`VALORANT-Win64-Shipping.exe` etc.) and Vanguard aren't listed, so gameplay stays on home internet.
+     - `Battle.net\Agent\`: Blizzard's downloader. The launcher window and the games (`Wow.exe` etc.) aren't included.
+
+     To add another app, put its `.exe` name in that file and restart the launcher.
+     An entry with a backslash matches part of the program's folder path, which is safer for generic names like `Agent.exe`. Write each backslash twice in the JSON.
+     The launcher only *adds* missing apps to ProxiFyre's config, so anything you change there yourself is kept.
    - It runs `ProxiFyre.exe` directly, only while the phone is ready.
      It stops it when you unplug the phone, stop the app, or close the window, so Steam always has a working connection.
      It doesn't use ProxiFyre's Windows service, because on some PCs that service times out on start.

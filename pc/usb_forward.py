@@ -17,10 +17,10 @@ Usage:
 
 import argparse
 import asyncio
+import ctypes
 import json
 import os
 import plistlib
-import signal
 import socket
 import struct
 import subprocess
@@ -112,13 +112,25 @@ async def pipe(reader, writer):
 
 
 class Forwarder:
-    """Accepts local connections and tunnels each one to the phone over USB."""
+    """Accepts local connections and tunnels each one to the phone over USB.
 
-    def __init__(self, phone_port):
+    With fallback_direct, connections that arrive while the phone is
+    unavailable are served by a local copy of the proxy (phone_proxy.py) over
+    this PC's own internet instead of being dropped. Some apps keep the proxy
+    address after it's switched off: the Claude desktop app bakes HTTPS_PROXY
+    into each session at start. They'd otherwise fail until the phone returns."""
+
+    def __init__(self, phone_port, fallback_direct=False):
         self.phone_port = phone_port
         self.device_id = None
         self.serial = None
         self.app_up = False
+        self.direct = None
+        if fallback_direct:
+            sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            import phone_proxy
+            phone_proxy.log = lambda msg: None  # it logs every connection; too noisy here
+            self.direct = phone_proxy.make_handler(None)
 
     async def status(self):
         """'no-device', 'no-app' or 'ready'. Cheap enough to poll every few
@@ -145,7 +157,10 @@ class Forwarder:
             p_reader, p_writer = await open_phone_port(self.device_id, self.phone_port)
         except (UsbmuxError, OSError):
             self.app_up = False  # the watcher re-checks and reports what's wrong
-            c_writer.close()
+            if self.direct:
+                await self.direct(c_reader, c_writer)  # serve it from this PC instead
+            else:
+                c_writer.close()
             return
         await asyncio.gather(pipe(c_reader, p_writer), pipe(p_reader, c_writer))
 
@@ -223,10 +238,10 @@ class WindowsProxy:
 
 
 class ProxiFyre:
-    """Runs ProxiFyre.exe (per-app SOCKS redirector) as a console child
-    process while the phone is ready. Its Windows service times out on start
-    on some PCs, but the console mode works, and this way it can never be
-    left running without the phone. Needs an elevated (admin) launcher."""
+    """Runs ProxiFyre.exe (per-app SOCKS redirector) as a child process in its
+    own hidden console while the phone is ready, and stops it with Ctrl+C,
+    the only way it cleans up its packet filter. Its Windows service times out
+    on start on some PCs; the console mode works. Needs an elevated launcher."""
 
     name = "ProxiFyre"
     DEFAULT_EXE = r"C:\Program Files\ProxiFyre\ProxiFyre.exe"
@@ -242,25 +257,40 @@ class ProxiFyre:
 
     def _ensure_config(self):
         """ProxiFyre won't start without app-config.json next to its exe.
-        Install ours (steam.exe -> this forwarder) the first time; never
-        overwrite one the user edited, just warn if it points elsewhere."""
+        Install ours the first time. Afterwards only *add* apps from our
+        template (pc/proxifyre-app-config.json) to the rule that points at this
+        forwarder, so apps added to the template reach existing installs
+        while anything the user added or changed is kept."""
         target = os.path.join(os.path.dirname(self.exe), "app-config.json")
         endpoint = "127.0.0.1:%d" % self.port
-        if os.path.exists(target):
-            with open(target, encoding="utf-8-sig") as f:
-                if endpoint not in f.read():
-                    log("warning: %s doesn't point at %s; apps it redirects won't reach the phone."
-                        % (target, endpoint))
-            return
         template = os.path.join(os.path.dirname(os.path.abspath(__file__)), "proxifyre-app-config.json")
         with open(template, encoding="utf-8") as f:
-            config = json.load(f)
-        for rule in config["proxies"]:
-            rule["socks5ProxyEndpoint"] = endpoint
+            wanted = json.load(f)
+        wanted_apps = [app for rule in wanted["proxies"] for app in rule["appNames"]]
+
+        if os.path.exists(target):
+            with open(target, encoding="utf-8-sig") as f:
+                config = json.load(f)
+            ours = [r for r in config.get("proxies", []) if r.get("socks5ProxyEndpoint") == endpoint]
+            if not ours:
+                log("warning: %s doesn't point at %s; apps it redirects won't reach the phone."
+                    % (target, endpoint))
+                return
+            have = {app.lower() for app in ours[0].get("appNames", [])}
+            added = [app for app in wanted_apps if app.lower() not in have]
+            if not added:
+                return
+            ours[0].setdefault("appNames", []).extend(added)
+            message = "ProxiFyre config: added %s" % ", ".join(added)
+        else:
+            config = wanted
+            for rule in config["proxies"]:
+                rule["socks5ProxyEndpoint"] = endpoint
+            message = "Installed ProxiFyre config: %s -> %s" % (", ".join(wanted_apps), endpoint)
         try:
             with open(target, "w", encoding="utf-8") as f:
                 json.dump(config, f, indent=2)
-            log("Installed ProxiFyre config: steam.exe -> %s" % endpoint)
+            log(message)
         except PermissionError:
             log("warning: no permission to write %s (run as administrator)." % target)
 
@@ -281,12 +311,17 @@ class ProxiFyre:
             return False, None
         if on:
             out = open(self.log_path, "w", encoding="utf-8")
-            # Own process group: our Ctrl+C doesn't hit it, but CTRL_BREAK can
-            # stop it cleanly. Shares our console, so closing the window ends it.
+            # Its own hidden console, so Ctrl+C can be sent to it alone (see
+            # stop_cleanly). Children inherit "ignore Ctrl+C" from their parent,
+            # so make sure that's off first or the Ctrl+C would be ignored.
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
+            hidden = subprocess.STARTUPINFO()
+            hidden.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            hidden.wShowWindow = 0  # SW_HIDE
             self.proc = subprocess.Popen(
                 [self.exe], cwd=os.path.dirname(self.exe), stdin=subprocess.DEVNULL,
                 stdout=out, stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=hidden)
             out.close()
             try:
                 self.proc.wait(timeout=4)  # a startup failure exits quickly
@@ -294,14 +329,27 @@ class ProxiFyre:
                 return False, "exited at startup: %s (log: %s)" % (self.last_output(), self.log_path)
             except subprocess.TimeoutExpired:
                 return True, None
-        try:
-            self.proc.send_signal(signal.CTRL_BREAK_EVENT)
-            self.proc.wait(timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
+        if not stop_cleanly(self.proc.pid, wait=lambda: self.proc.wait(timeout=15)):
             self.proc.kill()
             self.proc.wait(timeout=5)
+            log("warning: ProxiFyre didn't stop cleanly and was killed. If connections "
+                "misbehave, plug the phone back in or restart the PC.")
         self.proc = None
         return True, None
+
+    def stop_strays(self):
+        """Cleanly stop ProxiFyre instances left behind by a launcher that was
+        killed. A stray one keeps redirecting Steam to a forwarder that's gone."""
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq ProxiFyre.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        for row in out.splitlines():
+            fields = [f.strip('"') for f in row.split('","')]
+            if len(fields) > 1 and fields[1].isdigit():
+                pid = int(fields[1])
+                log("Stopping a leftover ProxiFyre (pid %d)..." % pid)
+                if not stop_cleanly(pid, wait=lambda: wait_for_exit(pid, 15)):
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
 
     def died(self):
         """True once if ProxiFyre exited on its own while it should be running."""
@@ -309,6 +357,42 @@ class ProxiFyre:
             self.proc = None
             return True
         return False
+
+
+def stop_cleanly(pid, wait):
+    """Send Ctrl+C to a console program running in its own console, then
+    call wait() (which raises TimeoutExpired if it doesn't exit). ProxiFyre
+    only removes its packet filter on Ctrl+C; Ctrl+Break or a kill skips that
+    and can leave the PC's connections broken until a reboot.
+
+    Raising Ctrl+C in our own console would hit us too, so a throwaway helper
+    process attaches to the target's console, ignores Ctrl+C itself, and
+    raises it there."""
+    helper = ("import ctypes,sys;k=ctypes.windll.kernel32;k.FreeConsole();"
+              "ok=k.AttachConsole(%d) and k.SetConsoleCtrlHandler(None,1) "
+              "and k.GenerateConsoleCtrlEvent(0,0);sys.exit(0 if ok else 1)" % pid)
+    try:
+        sent = subprocess.run([sys.executable, "-c", helper], timeout=10,
+                              creationflags=subprocess.CREATE_NO_WINDOW).returncode == 0
+        if sent:
+            wait()
+            return True
+    except subprocess.TimeoutExpired:
+        pass
+    return False
+
+
+def wait_for_exit(pid, timeout):
+    """wait() for a process we didn't start (no Popen object)."""
+    SYNCHRONIZE = 0x00100000
+    handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+    if not handle:
+        return  # already gone
+    try:
+        if ctypes.windll.kernel32.WaitForSingleObject(handle, int(timeout * 1000)) != 0:
+            raise subprocess.TimeoutExpired("pid %d" % pid, timeout)
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
 
 
 def on_console_close(callback):
@@ -373,7 +457,10 @@ async def watch(fwd, switches, interval=3):
                     "Start it in the app." % fwd.phone_port)
             else:
                 log("Waiting for the iPhone on USB (plug it in, unlock it, tap Trust)...")
-            # sc.exe can take a moment; keep the event loop (and traffic) moving.
+            if state != "ready" and fwd.direct:
+                log("Meanwhile, apps still using 127.0.0.1:%d go out over this PC's own internet."
+                    % fwd.local_port)
+            # Starting/stopping ProxiFyre can take a moment; keep traffic moving.
             await asyncio.to_thread(switches.set, state == "ready")
             last = state
         elif switches.redirector and switches.redirector.died():
@@ -394,7 +481,8 @@ def quiet_resets(loop, context):
 async def run(args):
     asyncio.get_running_loop().set_exception_handler(quiet_resets)
     local_port = args.local_port or args.port
-    fwd = Forwarder(args.port)
+    fwd = Forwarder(args.port, fallback_direct=args.fallback_direct)
+    fwd.local_port = local_port
     try:
         server = await asyncio.start_server(fwd.handle, args.listen, local_port, limit=BUF)
     except OSError as e:
@@ -406,6 +494,7 @@ async def run(args):
     if args.proxifyre is not None:
         redirector = ProxiFyre(args.proxifyre or None, local_port)
         if redirector.available:
+            redirector.stop_strays()
             log("ProxiFyre found; it will run only while the phone is ready.")
         else:
             log("ProxiFyre not found at %s; skipping it." % redirector.exe)
@@ -436,6 +525,9 @@ def main():
     ap.add_argument("--system-proxy", action="store_true",
                     help="turn the Windows system proxy on while the phone is ready, "
                          "and restore the previous settings on exit")
+    ap.add_argument("--fallback-direct", action="store_true",
+                    help="while the phone is unavailable, serve connections from this PC's own "
+                         "internet instead of dropping them (for apps that keep the proxy setting)")
     ap.add_argument("--bypass", action="append", default=[], metavar="HOST",
                     help="extra host that skips the proxy, e.g. *.example.com (repeatable). "
                          "Local addresses always skip it.")

@@ -10,5 +10,5 @@ if errorlevel 1 (
     exit /b
 )
 
-python "%~dp0pc\usb_forward.py" --port %PORT% --system-proxy --proxifyre
+python "%~dp0pc\usb_forward.py" --port %PORT% --system-proxy --proxifyre --fallback-direct
 if errorlevel 1 pause

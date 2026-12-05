@@ -3,7 +3,7 @@
   "bypassLan": true,
   "proxies": [
     {
-      "appNames": ["steam.exe"],
+      "appNames": ["steam.exe", "RiotClientServices.exe", "Battle.net\\Agent\\"],
       "socks5ProxyEndpoint": "127.0.0.1:8180",
       "socks5Transport": "TCP",
       "supportedProtocols": ["TCP"],
