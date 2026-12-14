@@ -21,6 +21,9 @@ There are two ways to run the proxy on the phone:
 | `.github/workflows/build-ios.yml` | GitHub | Builds the app into an `.ipa` file on a free macOS runner |
 | `phone_proxy.py` | iPhone (iSH) | The same proxy as a Python script. Uses only the standard library. |
 | `pc/set-proxy.ps1` | Windows | Turns the Windows system proxy on or off and tests the connection. |
+| `pc/usb_forward.py` | Windows, macOS | Reaches the app over the USB cable and turns the system proxy on while the phone is ready. |
+| `Phone Proxy.bat` / `Phone Proxy.command` | Windows / macOS | One-click launchers for USB mode. |
+| `mac/set-proxy.sh` | macOS | Turns the macOS system proxy on or off and tests the connection (hotspot mode). |
 
 ## 1a. Native app (recommended)
 
@@ -50,7 +53,9 @@ A paid developer account ($99/year) makes the app last a year.
   A phone call can interrupt it, and the app resumes afterwards.
 - **Keep alive: location** is the most reliable option. It shows the blue location indicator while it runs.
   If the proxy stops when the screen locks, turn this on.
-- **Only use cellular** makes outgoing traffic go over mobile data even when the phone is on Wi-Fi.
+- The proxy **never uses Wi-Fi**, even when the phone is on it: outgoing traffic always leaves as mobile data.
+  The exception is a VPN such as Cloudflare WARP: its tunnel rides whatever the phone uses, so with WARP on, turn the phone's Wi-Fi off.
+- **Only use cellular** goes one step further and skips VPNs too.
   With it on, the PC and the phone can both be on the same Wi-Fi network, and you don't need the hotspot.
 - **Require login** sets a username and password for both SOCKS5 and the HTTP proxy.
 
@@ -107,6 +112,34 @@ That includes Windows DNS lookups, background updates, and apps that ignore the 
 Windows will show "No internet" on the network icon. That's expected: apps that use the proxy work, and anything that ignores the proxy is blocked instead of leaking.
 To get those other apps working too, point Proxifier or sing-box at `127.0.0.1:8180` (SOCKS5).
 
+### On a Mac
+
+USB mode works the same way on macOS. macOS has Apple's USB service built in, so nothing needs to be installed. It uses the `python3` that comes with the Command Line Tools.
+
+1. Turn **Personal Hotspot off**, plug in the iPhone, unlock it and tap **Trust**.
+2. Start the proxy in the app and note its port.
+3. Double-click **`Phone Proxy.command`** and leave the Terminal window open. Enter your Mac password when it asks (see full capture below).
+   If the app uses a port other than 8180, edit the `PORT` line in the file first.
+   - The first time, macOS may block it because it was downloaded. Right-click it, choose **Open**, then **Open** again.
+     Or run this once in the folder: `xattr -d com.apple.quarantine "Phone Proxy.command"`.
+   - It turns the macOS proxy (web, secure web and SOCKS) **on** for every enabled network service (Wi-Fi, Ethernet...) while the phone is ready.
+     It turns it **off** again when you unplug the phone or stop the app.
+   - When you close the window or press Ctrl+C, your original proxy settings are restored.
+   - `--fallback-direct` works the same as on Windows.
+   - Every minute it checks where the phone's traffic leaves from. If that's your home internet (the phone is sending it over Wi-Fi), it prints a big **WARNING**.
+
+**Full capture (on by default):** some apps ignore the macOS proxy setting, such as Terminal tools (`brew`, `git`, `curl`), App Store helpers and game launchers.
+The launcher uses [sing-box](https://sing-box.sagernet.org) to send **all** of the Mac's traffic through the phone while it's ready, so those apps use it too.
+- Install it once: `brew install sing-box`. It needs admin rights, so the launcher asks for your Mac password.
+- Names are looked up on the phone, so DNS doesn't leak to your home network either.
+- Local network addresses (printers, NAS, `192.168.*`) stay local.
+- QUIC (UDP 443) is refused, so browsers use TCP, which the phone carries. Other UDP (game traffic, FaceTime calls) uses your home internet, because the phone proxy only carries TCP.
+- It runs only while the phone is ready, and stops when you unplug it, stop the app or close the window.
+- To turn it off, set `CAPTURE_ALL=0` in `Phone Proxy.command`. Then only apps that follow the macOS proxy use the phone, and no password is needed.
+
+The same thing from a terminal: `sudo python3 pc/usb_forward.py --port 8180 --system-proxy --capture-all`.
+ProxiFyre is Windows-only, so on a Mac full capture replaces the Steam setup below.
+
 ### Apps that ignore the Windows proxy (e.g. Steam and Riot downloads)
 
 Some apps ignore the Windows proxy setting. Steam's store pages (`steamwebhelper.exe`) follow it, but its login and game downloads (`steam.exe`) connect directly.
@@ -158,6 +191,12 @@ Choose how much of the PC's traffic should use the proxy.
 ```powershell
 .\pc\set-proxy.ps1            # on
 .\pc\set-proxy.ps1 -Off       # off
+```
+On a Mac:
+```sh
+mac/set-proxy.sh               # on, 172.20.10.1:1080
+mac/set-proxy.sh off           # off
+mac/set-proxy.sh test          # prints your phone's carrier IP
 ```
 This sets the Windows proxy setting, which uses the proxy's HTTP mode. Browsers, Windows Update, the Store and most apps follow this setting. Some games and apps that don't use HTTP ignore it.
 

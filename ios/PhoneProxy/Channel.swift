@@ -134,6 +134,10 @@ final class Channel {
             throw ProxyError.protocolError("invalid port")
         }
         let params = NWParameters.lowLatencyTCP()
+        // Never send proxied traffic out over Wi-Fi or wired Ethernet, even
+        // when the phone is on Wi-Fi: it must leave as the phone's mobile data.
+        // VPNs such as Cloudflare WARP still work (their tunnel is "other").
+        params.prohibitedInterfaceTypes = [.wifi, .wiredEthernet]
         if cellularOnly { params.requiredInterfaceType = .cellular }
         let conn = NWConnection(host: host, port: nwPort, using: params)
 

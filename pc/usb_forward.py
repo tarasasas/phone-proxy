@@ -2,15 +2,18 @@
 """
 usb_forward.py - reach the Phone Proxy app over the USB cable, no hotspot.
 
-Listens on 127.0.0.1:8180 on the PC and tunnels each connection through
-Apple's USB multiplexer (the "Apple Mobile Device Service" that iTunes /
-Apple Devices installs) to the proxy port on the iPhone.
+Listens on 127.0.0.1:8180 on this computer and tunnels each connection
+through Apple's USB multiplexer to the proxy port on the iPhone. On Windows
+that's the "Apple Mobile Device Service" that iTunes / Apple Devices
+installs; macOS has it built in (usbmuxd).
 
-With Personal Hotspot OFF, the PC has no route to the internet except
-through this tunnel, so nothing can leak out as hotspot data.
+With Personal Hotspot OFF, the computer has no route to the internet over
+the phone except through this tunnel, so nothing can leak out as hotspot data.
+
+Works on Windows and macOS.
 
 Usage:
-    python pc/usb_forward.py --system-proxy  # forward :8180 and manage the Windows proxy
+    python pc/usb_forward.py --system-proxy  # forward :8180 and manage the system proxy
     python pc/usb_forward.py --port 1080     # the port set in the app
     python pc/usb_forward.py                 # forward only; point apps at 127.0.0.1:8180
 """
@@ -29,7 +32,8 @@ import tempfile
 import threading
 import time
 
-USBMUX = ("127.0.0.1", 27015)
+USBMUX = ("127.0.0.1", 27015)          # Windows: Apple Mobile Device Service
+USBMUX_SOCKET = "/var/run/usbmuxd"     # macOS (and Linux with usbmuxd)
 BUF = 64 * 1024
 
 CONNECT_RESULTS = {
@@ -45,7 +49,10 @@ class UsbmuxError(Exception):
 
 
 def log(msg):
-    print(time.strftime("%H:%M:%S"), msg, flush=True)
+    try:
+        print(time.strftime("%H:%M:%S"), msg, flush=True)
+    except (OSError, ValueError):
+        pass  # the Terminal window is gone; cleanup must go on regardless
 
 
 # --------------------------------------------------------------------------- #
@@ -63,12 +70,20 @@ async def usbmux_request(reader, writer, message, tag):
     return plistlib.loads(await reader.readexactly(length - 16))
 
 
+def usbmux_connect():
+    if sys.platform == "win32":
+        return asyncio.open_connection(*USBMUX)
+    return asyncio.open_unix_connection(USBMUX_SOCKET)
+
+
 async def find_device():
     try:
-        reader, writer = await asyncio.open_connection(*USBMUX)
+        reader, writer = await usbmux_connect()
     except OSError:
-        raise UsbmuxError("Apple Mobile Device Service isn't reachable. "
-                          "Install iTunes or Apple Devices and make sure the service is running.")
+        if sys.platform == "win32":
+            raise UsbmuxError("Apple Mobile Device Service isn't reachable. "
+                              "Install iTunes or Apple Devices and make sure the service is running.")
+        raise UsbmuxError("Can't reach usbmuxd at %s." % USBMUX_SOCKET)
     try:
         reply = await usbmux_request(reader, writer, {"MessageType": "ListDevices"}, 1)
     finally:
@@ -81,7 +96,7 @@ async def find_device():
 
 async def open_phone_port(device_id, port):
     """Open a raw TCP stream to `port` on the iPhone, over USB."""
-    reader, writer = await asyncio.open_connection(*USBMUX)
+    reader, writer = await usbmux_connect()
     reply = await usbmux_request(reader, writer, {
         "MessageType": "Connect",
         "DeviceID": device_id,
@@ -111,12 +126,37 @@ async def pipe(reader, writer):
             pass
 
 
+PHONE_CONNECT_WAIT = 10  # seconds a new connection may wait for usbmuxd to open it to the phone
+HALF_OPEN_GRACE = 30  # seconds the other direction may go on once one side has finished
+
+
+async def splice(a_reader, a_writer, b_reader, b_writer):
+    """Pipe both ways. Once one side has finished, the other gets
+    HALF_OPEN_GRACE seconds to finish too, then both are closed. Waiting on it
+    forever leaked a connection (two open files) for every stalled download
+    part, until the forwarder ran out of files and crashed."""
+    tasks = [asyncio.ensure_future(pipe(a_reader, b_writer)),
+             asyncio.ensure_future(pipe(b_reader, a_writer))]
+    try:
+        _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if pending:
+            await asyncio.wait(pending, timeout=HALF_OPEN_GRACE)
+    finally:
+        for task in tasks:
+            task.cancel()
+        for writer in (a_writer, b_writer):
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+
 class Forwarder:
     """Accepts local connections and tunnels each one to the phone over USB.
 
     With fallback_direct, connections that arrive while the phone is
     unavailable are served by a local copy of the proxy (phone_proxy.py) over
-    this PC's own internet instead of being dropped. Some apps keep the proxy
+    this computer's own internet instead of being dropped. Some apps keep the proxy
     address after it's switched off: the Claude desktop app bakes HTTPS_PROXY
     into each session at start. They'd otherwise fail until the phone returns."""
 
@@ -126,6 +166,10 @@ class Forwarder:
         self.serial = None
         self.app_up = False
         self.direct = None
+        self.wifi_warned = False
+        self.exit_ip = None
+        self.next_exit_check = 0
+        self.misses = 0
         if fallback_direct:
             sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             import phone_proxy
@@ -137,16 +181,16 @@ class Forwarder:
         seconds: it only test-connects to the app when something changed."""
         try:
             device_id, self.serial = await find_device()
-        except (UsbmuxError, OSError):
+        except (UsbmuxError, OSError, asyncio.IncompleteReadError):
             self.device_id, self.app_up = None, False
             return "no-device"
         if device_id != self.device_id or not self.app_up:
             self.device_id = device_id
             try:
-                _, w = await open_phone_port(device_id, self.phone_port)
+                _, w = await asyncio.wait_for(open_phone_port(device_id, self.phone_port), PHONE_CONNECT_WAIT)
                 w.close()
                 self.app_up = True
-            except (UsbmuxError, OSError):
+            except (UsbmuxError, OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
                 self.app_up = False
         return "ready" if self.app_up else "no-app"
 
@@ -154,15 +198,72 @@ class Forwarder:
         try:
             if self.device_id is None:
                 raise UsbmuxError("iPhone not connected")
-            p_reader, p_writer = await open_phone_port(self.device_id, self.phone_port)
-        except (UsbmuxError, OSError):
+            # (A burst of connections can leave usbmuxd's answer hanging; without a limit those piled up.)
+            p_reader, p_writer = await asyncio.wait_for(open_phone_port(self.device_id, self.phone_port), PHONE_CONNECT_WAIT)
+        except asyncio.TimeoutError:
+            c_writer.close()  # (not the direct fallback: the phone is there, just busy; the app retries)
+            return
+        except (UsbmuxError, OSError, asyncio.IncompleteReadError):
             self.app_up = False  # the watcher re-checks and reports what's wrong
             if self.direct:
-                await self.direct(c_reader, c_writer)  # serve it from this PC instead
+                await self.direct(c_reader, c_writer)  # serve it from this computer instead
             else:
                 c_writer.close()
             return
-        await asyncio.gather(pipe(c_reader, p_writer), pipe(p_reader, c_writer))
+        await splice(c_reader, c_writer, p_reader, p_writer)
+
+    async def phone_exit_ip(self):
+        """The public IP the phone's traffic leaves from, asked through the app
+        itself (HTTP proxy mode). None if it can't tell, e.g. the app wants a login."""
+        reader, writer = await asyncio.wait_for(
+            open_phone_port(self.device_id, self.phone_port), PHONE_CONNECT_WAIT)
+        try:
+            writer.write(b"GET http://" + IP_ECHO.encode() + b"/ HTTP/1.1\r\nHost: " + IP_ECHO.encode()
+                         + b"\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            reply = await asyncio.wait_for(reader.read(-1), 20)
+        finally:
+            writer.close()
+        head, _, body = reply.partition(b"\r\n\r\n")
+        if b" 200 " not in head.split(b"\r\n", 1)[0] + b" ":
+            return None
+        return body.strip().decode("ascii", "replace") or None
+
+
+IP_ECHO = "api.ipify.org"
+APP_MISSES_BEFORE_OFF = 4  # checks (3 s apart) the app may miss before switching off
+WIFI_CHECK_EVERY = 60  # seconds
+
+
+def own_exit_ip():
+    """This computer's own public IP, never through any proxy. (With full
+    capture on, sing-box lets this process out directly.)"""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open("http://%s/" % IP_ECHO, timeout=15) as r:
+        return r.read().decode("ascii", "replace").strip()
+
+
+async def check_exit(fwd):
+    """Warn when the phone sends traffic out over Wi-Fi instead of mobile
+    data: then its public IP is the same as this computer's. The app can't
+    always prevent it (an older build, or a VPN such as WARP riding Wi-Fi)."""
+    try:
+        phone_ip, own_ip = await asyncio.gather(fwd.phone_exit_ip(), asyncio.to_thread(own_exit_ip))
+    except Exception:
+        return  # couldn't tell this time; the next check tries again
+    if not phone_ip:
+        return
+    on_wifi = phone_ip == own_ip
+    if on_wifi != fwd.wifi_warned or fwd.exit_ip != phone_ip:
+        if on_wifi:
+            log("\a" + "!" * 70)
+            log("WARNING: traffic is leaving through YOUR HOME INTERNET (%s), not mobile data." % phone_ip)
+            log("The iPhone is sending it over Wi-Fi. Turn the phone's Wi-Fi off, or update the app.")
+            log("!" * 70)
+        else:
+            log("Phone traffic leaves from %s (mobile data, not this computer's %s)." % (phone_ip, own_ip))
+    fwd.wifi_warned, fwd.exit_ip = on_wifi, phone_ip
 
 
 # --------------------------------------------------------------------------- #
@@ -172,6 +273,8 @@ class Forwarder:
 class WindowsProxy:
     """Points the Windows system proxy at the forwarder, and puts the user's
     original settings back afterwards."""
+
+    name = "Windows proxy"
 
     KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
     NAMES = ("ProxyEnable", "ProxyServer", "ProxyOverride")
@@ -234,6 +337,88 @@ class WindowsProxy:
             if not self.active:
                 return
             self._write(self.saved)
+            self.active = False
+
+
+class MacProxy:
+    """Points the macOS system proxy (web, secure web and SOCKS) of every
+    enabled network service at the forwarder, and puts the user's original
+    settings back afterwards. networksetup needs no admin rights for this."""
+
+    name = "macOS proxy"
+    KINDS = ("webproxy", "securewebproxy", "socksfirewallproxy")
+    LOCAL = ["localhost", "127.0.0.1", "::1", "*.local", "169.254/16",
+             "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+    def __init__(self, address, extra_bypass=()):
+        self.host, port = address.rsplit(":", 1)
+        self.port = int(port)
+        self.address = address
+        self.bypass = list(extra_bypass) + self.LOCAL
+        self.active = False
+        self.lock = threading.Lock()
+        self.services = self._services()
+        if not self.services:
+            raise RuntimeError("networksetup lists no enabled network services")
+        self.saved = {svc: self._read(svc) for svc in self.services}
+
+    @staticmethod
+    def _ns(*args):
+        out = subprocess.run(["networksetup"] + list(args), capture_output=True, text=True)
+        text = (out.stdout + out.stderr).strip()
+        if out.returncode != 0 or text.startswith("**"):
+            raise RuntimeError("networksetup %s: %s" % (" ".join(args), text))
+        return text
+
+    def _services(self):
+        lines = self._ns("-listallnetworkservices").splitlines()[1:]  # first line is a note
+        return [l for l in lines if l and not l.startswith("*")]   # "*" = disabled
+
+    def _read(self, svc):
+        state = {}
+        for kind in self.KINDS:
+            info = {}
+            for line in self._ns("-get" + kind, svc).splitlines():
+                key, _, value = line.partition(":")
+                info[key.strip()] = value.strip()
+            enabled = info.get("Enabled") == "Yes"
+            server, port = info.get("Server", ""), int(info.get("Port") or 0)
+            # A previous run that was killed may have left our setting behind;
+            # don't "restore" that.
+            if server == self.host and port == self.port:
+                enabled, server, port = False, "", 0
+            state[kind] = (enabled, server, port)
+        domains = self._ns("-getproxybypassdomains", svc).splitlines()
+        state["bypass"] = [] if domains and domains[0].startswith("There aren't") else domains
+        return state
+
+    def _write(self, svc, state):
+        for kind in self.KINDS:
+            enabled, server, port = state[kind]
+            # Also when server is "": that clears what we stored, so restoring
+            # an unset proxy doesn't leave 127.0.0.1 behind (switched off).
+            self._ns("-set" + kind, svc, server, str(port))
+            self._ns("-set" + kind + "state", svc, "on" if enabled else "off")
+        self._ns("-setproxybypassdomains", svc, *(state["bypass"] or ["Empty"]))
+
+    def enable(self):
+        with self.lock:
+            if self.active:
+                return
+            ours = {kind: (True, self.host, self.port) for kind in self.KINDS}
+            for svc in self.services:
+                self._write(svc, dict(ours, bypass=self.bypass))
+            self.active = True
+
+    def restore(self):
+        with self.lock:
+            if not self.active:
+                return
+            for svc in self.services:
+                try:
+                    self._write(svc, self.saved[svc])
+                except RuntimeError as e:
+                    log("warning: couldn't restore %s: %s" % (svc, e))
             self.active = False
 
 
@@ -359,6 +544,149 @@ class ProxiFyre:
         return False
 
 
+class SingBox:
+    """macOS: captures ALL of this Mac's traffic with sing-box (a TUN device)
+    and sends it to the forwarder, so apps that ignore the system proxy
+    (Terminal tools, App Store helpers, games' launchers) use the phone too.
+    Runs only while the phone is ready. Needs root (the launcher uses sudo).
+
+    - DNS queries that reach the capture are answered through the phone
+      (TCP to 1.1.1.1). Real answers, so nothing is left broken after it stops.
+    - The forwarder's own connections (the direct fallback, the Wi-Fi check)
+      are let out directly, or they'd loop back into the capture.
+    - Local network addresses stay local. QUIC (UDP 443) is refused, so
+      browsers fall back to TCP, which the phone carries. Other UDP (games,
+      calls) goes out over this Mac's own internet: the phone proxy is TCP only."""
+
+    name = "Full capture (sing-box)"
+    WRAPPER = ('exec 3<&0; "$0" run -c "$1" </dev/null & sb=$!; '
+               '{ read _ <&3; kill $sb 2>/dev/null; } & watcher=$!; '
+               'wait $sb; status=$?; kill $watcher 2>/dev/null; exit $status')
+    CANDIDATES = ("/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box")
+
+    def __init__(self, exe, port):
+        import shutil
+        self.exe = exe or next((c for c in self.CANDIDATES if os.path.exists(c)), None) \
+            or shutil.which("sing-box")
+        self.available = bool(self.exe) and os.path.exists(self.exe)
+        self.port = port
+        self.proc = None
+        base = os.path.join(tempfile.gettempdir(), "phone-proxy-sing-box")
+        self.config_path, self.log_path = base + ".json", base + ".log"
+
+    @staticmethod
+    def own_path():
+        """This process's executable as the kernel sees it (for Homebrew's
+        Python that's inside Python.app, not the python3 symlink)."""
+        out = subprocess.run(["ps", "-o", "comm=", "-p", str(os.getpid())],
+                             capture_output=True, text=True).stdout.strip()
+        return os.path.realpath(out or sys.executable)
+
+    def config(self):
+        return {
+            "log": {"level": "warn", "timestamp": True},
+            "dns": {
+                "servers": [
+                    # Through the phone, over TCP (the phone proxy has no UDP).
+                    {"type": "tcp", "tag": "phone-dns", "server": "1.1.1.1", "detour": "phone"},
+                    {"type": "udp", "tag": "direct-dns", "server": "1.1.1.1"},
+                ],
+                "final": "phone-dns",
+            },
+            "inbounds": [{
+                "type": "tun", "tag": "tun",
+                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                "auto_route": True, "strict_route": True,
+            }],
+            "outbounds": [
+                {"type": "socks", "tag": "phone", "server": "127.0.0.1",
+                 "server_port": self.port, "version": "5"},
+                {"type": "direct", "tag": "direct"},
+            ],
+            "route": {
+                "rules": [
+                    {"action": "sniff"},
+                    {"protocol": "dns", "action": "hijack-dns"},
+                    {"process_path": [self.own_path()], "outbound": "direct"},
+                    {"ip_is_private": True, "outbound": "direct"},
+                    {"network": "udp", "port": 443, "action": "reject"},
+                    {"network": "udp", "outbound": "direct"},
+                ],
+                "final": "phone",
+                "auto_detect_interface": True,
+                "find_process": True,
+                "default_domain_resolver": "direct-dns",
+            },
+        }
+
+    def write_config(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(self.config(), f, indent=2)
+        out = subprocess.run([self.exe, "check", "-c", self.config_path], capture_output=True, text=True)
+        if out.returncode != 0:
+            raise RuntimeError("sing-box rejected its config: %s" % (out.stdout + out.stderr).strip())
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def last_output(self):
+        try:
+            with open(self.log_path, encoding="utf-8", errors="replace") as f:
+                lines = [l.strip() for l in f if l.strip()]
+            return lines[-1] if lines else "no output"
+        except OSError:
+            return "no output"
+
+    def set(self, on):
+        """Start or stop sing-box. Returns (changed, error message or None)."""
+        if not self.available or self.running() == on:
+            return False, None
+        if on:
+            out = open(self.log_path, "w", encoding="utf-8")
+            # A small shell wrapper holds the read end of a pipe from us. When
+            # this process ends in any way (window closed, crash, kill -9),
+            # the pipe closes and the wrapper stops sing-box. Otherwise a
+            # leftover sing-box keeps sending every connection to a forwarder
+            # that's gone, and nothing on the Mac gets through.
+            self.proc = subprocess.Popen(
+                ["/bin/sh", "-c", self.WRAPPER, self.exe, self.config_path],
+                stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
+                start_new_session=True)  # Ctrl+C in the window is ours to handle
+            out.close()
+            try:
+                self.proc.wait(timeout=3)  # a startup failure exits quickly
+                self.proc = None
+                return False, "exited at startup: %s (log: %s)" % (self.last_output(), self.log_path)
+            except subprocess.TimeoutExpired:
+                return True, None
+        self.proc.stdin.close()  # the wrapper SIGTERMs sing-box, which removes its routes
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        self.proc = None
+        return True, None
+
+    def stop_strays(self):
+        """Stop a sing-box left behind by a launcher that was killed: it would
+        keep sending everything to a forwarder that's gone."""
+        out = subprocess.run(["pgrep", "-f", "sing-box run -c " + self.config_path],
+                             capture_output=True, text=True).stdout.split()
+        for pid in out:
+            if int(pid) == os.getpid():
+                continue
+            log("Stopping a leftover sing-box (pid %s)..." % pid)
+            subprocess.run(["kill", pid])
+
+    def died(self):
+        """True once if sing-box exited on its own while it should be running."""
+        if self.proc is not None and self.proc.poll() is not None:
+            self.proc = None
+            return True
+        return False
+
+
 def stop_cleanly(pid, wait):
     """Send Ctrl+C to a console program running in its own console, then
     call wait() (which raises TimeoutExpired if it doesn't exit). ProxiFyre
@@ -417,7 +745,8 @@ def on_console_close(callback):
 
 class Switches:
     """Everything that should be on only while the phone is ready: the
-    Windows proxy setting and, optionally, ProxiFyre."""
+    system proxy setting and, optionally, ProxiFyre (Windows) or sing-box
+    (macOS full capture)."""
 
     def __init__(self, proxy, redirector):
         self.proxy = proxy
@@ -426,20 +755,28 @@ class Switches:
 
     def set(self, on):
         with self.lock:
+            if not on and self.redirector:
+                self._redirector(False)  # first: it routes everything to us
             if self.proxy:
                 if on and not self.proxy.active:
                     self.proxy.enable()
-                    log("Windows proxy ON  -> %s" % self.proxy.address)
+                    log("%s ON  -> %s" % (self.proxy.name, self.proxy.address))
                 elif not on and self.proxy.active:
                     self.proxy.restore()
-                    log("Windows proxy OFF (restored your previous settings)")
-            if self.redirector:
-                changed, error = self.redirector.set(on)
-                if error:
-                    log("couldn't %s %s: %s" % ("start" if on else "stop", self.redirector.name, error))
-                elif changed:
-                    log("%s %s" % (self.redirector.name,
-                                   "ON  (apps it redirects now use the phone)" if on else "OFF"))
+                    log("%s OFF (restored your previous settings)" % self.proxy.name)
+            if on and self.redirector:
+                self._redirector(True)
+
+    def _redirector(self, on):
+        try:
+            changed, error = self.redirector.set(on)
+        except Exception as e:
+            changed, error = False, "%s: %s" % (type(e).__name__, e)
+        if error:
+            log("couldn't %s %s: %s" % ("start" if on else "stop", self.redirector.name, error))
+        elif changed:
+            log("%s %s" % (self.redirector.name,
+                           "ON  (apps it redirects now use the phone)" if on else "OFF"))
 
     def off(self):
         self.set(False)
@@ -448,25 +785,50 @@ class Switches:
 async def watch(fwd, switches, interval=3):
     last = None
     while True:
-        state = await fwd.status()
-        if state != last:
-            if state == "ready":
-                log("Ready: iPhone (%s) is proxying on port %d." % (fwd.serial, fwd.phone_port))
-            elif state == "no-app":
-                log("iPhone connected, but Phone Proxy isn't answering on port %d. "
-                    "Start it in the app." % fwd.phone_port)
-            else:
-                log("Waiting for the iPhone on USB (plug it in, unlock it, tap Trust)...")
-            if state != "ready" and fwd.direct:
-                log("Meanwhile, apps still using 127.0.0.1:%d go out over this PC's own internet."
-                    % fwd.local_port)
-            # Starting/stopping ProxiFyre can take a moment; keep traffic moving.
-            await asyncio.to_thread(switches.set, state == "ready")
-            last = state
-        elif switches.redirector and switches.redirector.died():
-            log("%s stopped unexpectedly: %s. Restart the launcher to try again."
-                % (switches.redirector.name, switches.redirector.last_output()))
+        try:
+            last = await watch_once(fwd, switches, last)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # a hiccup is logged and retried, never the end of the forwarder
+            log("check failed (%s: %s); trying again in %d s" % (type(e).__name__, e, interval))
         await asyncio.sleep(interval)
+
+
+async def watch_once(fwd, switches, last):
+    """One look at the phone, switching the proxy to match. Returns the state."""
+    state = await fwd.status()
+    # Under heavy load (a speed test, a many-part download) one connection to
+    # the app can fail while the app is fine. Switching off then would drop
+    # every open connection, and switching back on a few seconds later made
+    # downloads crawl. So while ready, the app must miss a few checks in a
+    # row first. Unplugging (no-device) still switches off at once.
+    if last == "ready" and state == "no-app":
+        fwd.misses += 1
+        if fwd.misses < APP_MISSES_BEFORE_OFF:
+            fwd.app_up = False  # re-test it on the next check
+            return "ready"
+    fwd.misses = 0
+    if state != last:
+        if state == "ready":
+            log("Ready: iPhone (%s) is proxying on port %d." % (fwd.serial, fwd.phone_port))
+        elif state == "no-app":
+            log("iPhone connected, but Phone Proxy isn't answering on port %d. "
+                "Start it in the app." % fwd.phone_port)
+        else:
+            log("Waiting for the iPhone on USB (plug it in, unlock it, tap Trust)...")
+        if state != "ready" and fwd.direct:
+            log("Meanwhile, apps still using 127.0.0.1:%d go out over this computer's own internet."
+                % fwd.local_port)
+        # Starting/stopping ProxiFyre can take a moment; keep traffic moving.
+        await asyncio.to_thread(switches.set, state == "ready")
+        fwd.next_exit_check = 0  # check where traffic leaves right away
+    elif switches.redirector and switches.redirector.died():
+        log("%s stopped unexpectedly: %s. Restart the launcher to try again."
+            % (switches.redirector.name, switches.redirector.last_output()))
+    if state == "ready" and time.monotonic() >= fwd.next_exit_check:
+        fwd.next_exit_check = time.monotonic() + WIFI_CHECK_EVERY
+        asyncio.ensure_future(check_exit(fwd))  # in the background: it takes a few seconds
+    return state
 
 
 def quiet_resets(loop, context):
@@ -489,7 +851,14 @@ async def run(args):
         sys.exit("Can't listen on %s:%d (%s). Is another copy already running?"
                  % (args.listen, local_port, e.strerror or e))
 
-    proxy = WindowsProxy("127.0.0.1:%d" % local_port, args.bypass) if args.system_proxy else None
+    proxy = None
+    if args.system_proxy:
+        system_proxy = WindowsProxy if sys.platform == "win32" else MacProxy
+        try:
+            proxy = system_proxy("127.0.0.1:%d" % local_port, args.bypass)
+        except RuntimeError as e:
+            server.close()
+            sys.exit("Can't manage the system proxy: %s" % e)
     redirector = None
     if args.proxifyre is not None:
         redirector = ProxiFyre(args.proxifyre or None, local_port)
@@ -499,8 +868,30 @@ async def run(args):
         else:
             log("ProxiFyre not found at %s; skipping it." % redirector.exe)
             redirector = None
+    if args.capture_all is not None:
+        redirector = SingBox(args.capture_all or None, local_port)
+        if not redirector.available:
+            server.close()
+            sys.exit("sing-box not found. Install it with: brew install sing-box")
+        try:
+            redirector.write_config()
+        except RuntimeError as e:
+            server.close()
+            sys.exit(str(e))
+        redirector.stop_strays()
+        log("Full capture: ALL of this Mac's traffic will use the phone while it's ready.")
     switches = Switches(proxy, redirector)
-    close_handler = on_console_close(switches.off) if (proxy or redirector) else None
+    close_handler = None
+    if proxy or redirector:
+        if sys.platform == "win32":
+            close_handler = on_console_close(switches.off)
+        else:
+            # Closing the Terminal window sends SIGHUP; logout/shutdown SIGTERM.
+            # Cancel the main task so the finally below restores the settings.
+            import signal
+            task = asyncio.current_task()
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                asyncio.get_running_loop().add_signal_handler(sig, task.cancel)
 
     log("Forwarding %s:%d -> iPhone:%d over USB. Press Ctrl+C to stop."
         % (args.listen, local_port, args.port))
@@ -516,6 +907,23 @@ async def run(args):
         del close_handler
 
 
+def raise_file_limit(want=10240):
+    """Each proxied connection holds two files (the app's socket and the USB
+    stream), and macOS starts a Terminal program with only 256. A many-part
+    download (Ollama: 37 parts at once, plus retries) ran that out, and the
+    forwarder crashed. 10240 is macOS's per-process maximum."""
+    if sys.platform == "win32":
+        return
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = want if hard == resource.RLIM_INFINITY else min(want, hard)
+    if soft < target:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (ValueError, OSError) as e:
+            log("warning: couldn't raise the open-file limit from %d: %s" % (soft, e))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Use Phone Proxy over USB, without the hotspot")
     ap.add_argument("--port", type=int, default=8180,
@@ -523,7 +931,7 @@ def main():
     ap.add_argument("--local-port", type=int, help="port on this PC (default: same as --port)")
     ap.add_argument("--listen", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
     ap.add_argument("--system-proxy", action="store_true",
-                    help="turn the Windows system proxy on while the phone is ready, "
+                    help="turn the system proxy (Windows or macOS) on while the phone is ready, "
                          "and restore the previous settings on exit")
     ap.add_argument("--fallback-direct", action="store_true",
                     help="while the phone is unavailable, serve connections from this PC's own "
@@ -531,15 +939,27 @@ def main():
     ap.add_argument("--bypass", action="append", default=[], metavar="HOST",
                     help="extra host that skips the proxy, e.g. *.example.com (repeatable). "
                          "Local addresses always skip it.")
+    ap.add_argument("--capture-all", nargs="?", const="", metavar="EXE",
+                    help="macOS: send ALL traffic through the phone with sing-box while it's "
+                         "ready, not only apps that follow the system proxy; optional path to "
+                         "sing-box. Needs root (sudo).")
     ap.add_argument("--proxifyre", nargs="?", const="", metavar="EXE",
                     help="run ProxiFyre (per-app redirector, e.g. for steam.exe) only while the "
                          "phone is ready; optional path to ProxiFyre.exe. Needs admin.")
     args = ap.parse_args()
-    if (args.system_proxy or args.proxifyre is not None) and sys.platform != "win32":
-        sys.exit("--system-proxy and --proxifyre only work on Windows")
+    raise_file_limit()
+    if args.system_proxy and sys.platform not in ("win32", "darwin"):
+        sys.exit("--system-proxy only works on Windows and macOS")
+    if args.proxifyre is not None and sys.platform != "win32":
+        sys.exit("--proxifyre only works on Windows")
+    if args.capture_all is not None:
+        if sys.platform != "darwin":
+            sys.exit("--capture-all only works on macOS (on Windows, use --proxifyre)")
+        if os.geteuid() != 0:
+            sys.exit("--capture-all needs root: run it with sudo")
     try:
         asyncio.run(run(args))
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         pass
 
 

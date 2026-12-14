@@ -113,7 +113,7 @@ struct ContentView: View {
         } header: {
             Text("Settings")
         } footer: {
-            Text("Stop the proxy to change settings. \"Only use cellular\" lets the PC share the phone's mobile data even when both are on the same Wi-Fi. Keep-alive stops iOS from pausing the proxy when you leave the app; location is the most reliable.")
+            Text("Stop the proxy to change settings. The proxy never uses Wi-Fi, even when the phone is on it. \"Only use cellular\" also skips VPNs such as WARP. Keep-alive stops iOS from pausing the proxy when you leave the app; location is the most reliable.")
         }
         .disabled(model.isOn)
     }
